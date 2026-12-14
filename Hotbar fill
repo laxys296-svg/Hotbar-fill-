@@ -1,0 +1,160 @@
+name: Compilar mod
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Crear archivos
+        run: |
+          mkdir -p src/main/java/com/ejemplo/hotbar src/main/resources
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  gradlePluginPortal()
+              }
+          }
+          rootProject.name = 'hotbar-fija'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins { id 'fabric-loom' version '1.9.2' }
+          version = '1.0.0'
+          group = 'com.ejemplo'
+          dependencies {
+              minecraft 'com.mojang:minecraft:1.21.4'
+              mappings 'net.fabricmc:yarn:1.21.4+build.8:v2'
+              modImplementation 'net.fabricmc:fabric-loader:0.16.10'
+              modImplementation 'net.fabricmc.fabric-api:fabric-api:0.119.2+1.21.4'
+          }
+          tasks.withType(JavaCompile).configureEach { options.release = 21 }
+          EOF
+
+          echo "org.gradle.jvmargs=-Xmx2G" > gradle.properties
+
+          cat > src/main/resources/fabric.mod.json <<'EOF'
+          {
+            "schemaVersion": 1,
+            "id": "hotbarfija",
+            "version": "1.0.0",
+            "name": "Hotbar Fija",
+            "environment": "client",
+            "entrypoints": { "client": ["com.ejemplo.hotbar.HotbarFija"] },
+            "depends": { "minecraft": "1.21.4", "fabricloader": ">=0.16.0", "fabric-api": "*" }
+          }
+          EOF
+
+          cat > src/main/java/com/ejemplo/hotbar/HotbarFija.java <<'EOF'
+          package com.ejemplo.hotbar;
+
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.option.KeyBinding;
+          import net.minecraft.client.util.InputUtil;
+          import net.minecraft.registry.Registries;
+          import net.minecraft.screen.slot.SlotActionType;
+          import net.minecraft.text.Text;
+          import org.lwjgl.glfw.GLFW;
+
+          import java.io.IOException;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public class HotbarFija implements ClientModInitializer {
+              private static final String VACIO = "minecraft:air";
+              private final Path archivo = FabricLoader.getInstance().getConfigDir().resolve("hotbarfija.txt");
+              private List<String> guardada = new ArrayList<>();
+              private boolean activo = true;
+              private int espera = 0;
+
+              @Override
+              public void onInitializeClient() {
+                  KeyBinding guardar = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                          "Guardar hotbar", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_H, "Hotbar Fija"));
+                  KeyBinding alternar = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                          "Activar/desactivar", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_J, "Hotbar Fija"));
+                  cargar();
+
+                  ClientTickEvents.END_CLIENT_TICK.register(client -> {
+                      if (client.player == null || client.interactionManager == null) return;
+                      while (guardar.wasPressed()) guardarHotbar(client);
+                      while (alternar.wasPressed()) {
+                          activo = !activo;
+                          avisar(client, activo ? "Orden automático activado" : "Orden automático desactivado");
+                      }
+                      if (espera > 0) espera--;
+                      else if (activo) ordenar(client);
+                  });
+              }
+
+              private String id(MinecraftClient client, int slot) {
+                  return Registries.ITEM.getId(client.player.getInventory().getStack(slot).getItem()).toString();
+              }
+
+              private void guardarHotbar(MinecraftClient client) {
+                  guardada = new ArrayList<>();
+                  for (int i = 0; i < 9; i++) guardada.add(id(client, i));
+                  try {
+                      Files.write(archivo, guardada);
+                      avisar(client, "Hotbar guardada");
+                  } catch (IOException e) {
+                      avisar(client, "No se pudo guardar el archivo");
+                  }
+              }
+
+              private void cargar() {
+                  try {
+                      if (Files.exists(archivo)) guardada = Files.readAllLines(archivo);
+                  } catch (IOException e) {
+                      e.printStackTrace();
+                  }
+              }
+
+              private void ordenar(MinecraftClient client) {
+                  var player = client.player;
+                  if (guardada.size() != 9 || client.currentScreen != null || player.isSpectator()
+                          || player.currentScreenHandler != player.playerScreenHandler
+                          || !player.playerScreenHandler.getCursorStack().isEmpty()) return;
+
+                  for (int destino = 0; destino < 9; destino++) {
+                      String buscado = guardada.get(destino);
+                      if (buscado.equals(VACIO) || id(client, destino).equals(buscado)) continue;
+
+                      for (int origen = 0; origen < 36; origen++) {
+                          if (!id(client, origen).equals(buscado)) continue;
+                          if (origen < 9 && guardada.get(origen).equals(buscado)) continue;
+
+                          int slot = origen < 9 ? 36 + origen : origen;
+                          client.interactionManager.clickSlot(player.playerScreenHandler.syncId,
+                                  slot, destino, SlotActionType.SWAP, player);
+                          espera = 4;
+                          return;
+                      }
+                  }
+              }
+
+              private void avisar(MinecraftClient client, String mensaje) {
+                  client.player.sendMessage(Text.literal(mensaje), true);
+              }
+          }
+          EOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.12'
+      - run: gradle build --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hotbar-fija
+          path: build/libs/*.jar
+          if-no-files-found: error
