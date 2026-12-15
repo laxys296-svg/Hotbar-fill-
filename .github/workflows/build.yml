@@ -37,7 +37,7 @@ jobs:
           {
             "schemaVersion": 1,
             "id": "hotbarfija",
-            "version": "1.0.0",
+            "version": "1.0.1",
             "name": "Hotbar Fija",
             "environment": "client",
             "entrypoints": { "client": ["com.ejemplo.hotbar.HotbarFija"] },
@@ -55,6 +55,8 @@ jobs:
           import net.minecraft.client.MinecraftClient;
           import net.minecraft.client.option.KeyBinding;
           import net.minecraft.client.util.InputUtil;
+          import net.minecraft.component.DataComponentTypes;
+          import net.minecraft.item.ItemStack;
           import net.minecraft.registry.Registries;
           import net.minecraft.screen.slot.SlotActionType;
           import net.minecraft.text.Text;
@@ -67,8 +69,8 @@ jobs:
           import java.util.List;
 
           public class HotbarFija implements ClientModInitializer {
-              private static final String VACIO = "minecraft:air";
-              private final Path archivo = FabricLoader.getInstance().getConfigDir().resolve("hotbarfija.txt");
+              private static final String VACIO = "minecraft:air|";
+              private final Path archivo = FabricLoader.getInstance().getConfigDir().resolve("hotbarfija2.txt");
               private List<String> guardada = new ArrayList<>();
               private boolean activo = true;
               private int espera = 0;
@@ -93,8 +95,12 @@ jobs:
                   });
               }
 
+              // Clave del objeto: tipo + nombre personalizado (el del yunque)
               private String id(MinecraftClient client, int slot) {
-                  return Registries.ITEM.getId(client.player.getInventory().getStack(slot).getItem()).toString();
+                  ItemStack pila = client.player.getInventory().getStack(slot);
+                  String tipo = Registries.ITEM.getId(pila.getItem()).toString();
+                  Text nombre = pila.get(DataComponentTypes.CUSTOM_NAME);
+                  return tipo + "|" + (nombre == null ? "" : nombre.getString());
               }
 
               private void guardarHotbar(MinecraftClient client) {
