@@ -427,7 +427,38 @@ jobs:
           }
           EOF
 
-      - name: Parte específica de 1.21.4
+             - name: Parte específica de 1.21.4
+        if: ${{ !matrix.nueva }}
+        run: |
+          cat > src/main/java/com/ejemplo/hotbar/Compat.java <<'EOF'
+          package com.ejemplo.hotbar;
+
+          import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+          import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.option.KeyBinding;
+          import net.minecraft.client.util.InputUtil;
+          import net.minecraft.entity.player.PlayerEntity;
+
+          import java.util.function.Consumer;
+
+          final class Compat {
+              static KeyBinding tecla(String nombre, int codigo) {
+                  return KeyBindingHelper.registerKeyBinding(
+                          new KeyBinding(nombre, InputUtil.Type.KEYSYM, codigo, "Hotbar Fija"));
+              }
+
+              static void hud(Consumer<DrawContext> dibujo) {
+                  HudRenderCallback.EVENT.register((ctx, tickCounter) -> dibujo.accept(ctx));
+              }
+
+              static int slot(PlayerEntity jugador) {
+                  return jugador.getInventory().selectedSlot;
+              }
+          }
+          EOF
+
+      - name: Parte específica de 1.21.11
         if: ${{ matrix.nueva }}
         run: |
           cat > src/main/java/com/ejemplo/hotbar/Compat.java <<'EOF'
@@ -438,6 +469,7 @@ jobs:
           import net.minecraft.client.gui.DrawContext;
           import net.minecraft.client.option.KeyBinding;
           import net.minecraft.client.util.InputUtil;
+          import net.minecraft.entity.player.PlayerEntity;
           import net.minecraft.util.Identifier;
 
           import java.util.function.Consumer;
@@ -455,21 +487,9 @@ jobs:
                   HudElementRegistry.addLast(Identifier.of("hotbarfija", "cooldowns"),
                           (ctx, tickCounter) -> dibujo.accept(ctx));
               }
+
+              static int slot(PlayerEntity jugador) {
+                  return jugador.getInventory().getSelectedSlot();
+              }
           }
           EOF
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 21
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: ${{ matrix.gradle }}
-      - run: gradle build --no-daemon
-      - uses: actions/upload-artifact@v4
-        with:
-          name: hotbar-fija-${{ matrix.mc }}
-          path: |
-            build/libs/*.jar
-            !build/libs/*-sources.jar
-          if-no-files-found: error
