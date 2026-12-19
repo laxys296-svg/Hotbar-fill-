@@ -38,7 +38,7 @@ jobs:
 
           cat > build.gradle <<'EOF'
           plugins { id 'fabric-loom' version '${{ matrix.loom }}' }
-          version = '1.0.6+${{ matrix.mc }}'
+          version = '1.1.0+${{ matrix.mc }}'
           group = 'com.ejemplo'
           dependencies {
               minecraft 'com.mojang:minecraft:${{ matrix.mc }}'
@@ -55,7 +55,7 @@ jobs:
           {
             "schemaVersion": 1,
             "id": "hotbarfija",
-            "version": "1.0.6",
+            "version": "1.1.0",
             "name": "Hotbar Fija",
             "environment": "client",
             "entrypoints": { "client": ["com.ejemplo.hotbar.HotbarFija"] },
@@ -67,6 +67,7 @@ jobs:
           package com.ejemplo.hotbar;
 
           import com.mojang.brigadier.arguments.DoubleArgumentType;
+          import com.mojang.brigadier.arguments.IntegerArgumentType;
           import net.fabricmc.api.ClientModInitializer;
           import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
           import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
@@ -89,23 +90,25 @@ jobs:
           import java.util.ArrayDeque;
           import java.util.ArrayList;
           import java.util.HashMap;
+          import java.util.HashSet;
           import java.util.List;
           import java.util.Map;
+          import java.util.Set;
 
           public class HotbarFija implements ClientModInitializer {
               private static final String VACIO = "minecraft:air|";
               private final Path archivo = FabricLoader.getInstance().getConfigDir().resolve("hotbarfija2.txt");
-              private final Path archivoCd = FabricLoader.getInstance().getConfigDir().resolve("hotbarfija_cd.txt");
+              private final Path archivoCd = FabricLoader.getInstance().getConfigDir().resolve("hotbarfija_cd3.txt");
               private List<String> guardada = new ArrayList<>();
               private boolean activo = true;
 
-              // Control anti-bucle
               private int espera = 0;
               private int estable = 0;
               private long pausaHasta = 0;
               private final ArrayDeque<Long> recientes = new ArrayDeque<>();
 
               private boolean usandoAntes = false;
+              // Clave = tipo|nombre normalizado
               private final Map<String, Double> duraciones = new HashMap<>();
               private final Map<String, Long> fin = new HashMap<>();
 
@@ -118,32 +121,39 @@ jobs:
                   cargarCd();
 
                   ClientTickEvents.END_CLIENT_TICK.register(client -> tick(client, guardar, alternar, manual));
-
                   Compat.hud(this::dibujar);
 
                   ClientCommandRegistrationCallback.EVENT.register((dispatcher, registro) ->
                           dispatcher.register(ClientCommandManager.literal("cd")
                                   .then(ClientCommandManager.argument("segundos", DoubleArgumentType.doubleArg(0.1))
-                                          .executes(c -> poner(c.getSource(), DoubleArgumentType.getDouble(c, "segundos"))))
+                                          .executes(c -> poner(c.getSource(), DoubleArgumentType.getDouble(c, "segundos"), -1))
+                                          .then(ClientCommandManager.argument("slot", IntegerArgumentType.integer(1, 36))
+                                                  .executes(c -> poner(c.getSource(), DoubleArgumentType.getDouble(c, "segundos"),
+                                                          IntegerArgumentType.getInteger(c, "slot") - 1))))
                                   .then(ClientCommandManager.literal("quitar")
-                                          .executes(c -> quitar(c.getSource())))
+                                          .executes(c -> quitar(c.getSource(), -1))
+                                          .then(ClientCommandManager.argument("slot", IntegerArgumentType.integer(1, 36))
+                                                  .executes(c -> quitar(c.getSource(), IntegerArgumentType.getInteger(c, "slot") - 1))))
                                   .then(ClientCommandManager.literal("lista")
-                                          .executes(c -> lista(c.getSource())))));
+                                          .executes(c -> lista(c.getSource())))
+                                  .then(ClientCommandManager.literal("items")
+                                          .executes(c -> items(c.getSource())))
+                                  .then(ClientCommandManager.literal("info")
+                                          .executes(c -> info(c.getSource())))));
               }
 
               private void tick(MinecraftClient client, KeyBinding guardar, KeyBinding alternar, KeyBinding manual) {
                   if (client.player == null || client.interactionManager == null) return;
                   while (guardar.wasPressed()) guardarHotbar(client);
-                  while (manual.wasPressed()) iniciar(clave(client.player.getMainHandStack()), client);
+                  while (manual.wasPressed()) iniciar(client, client.player.getMainHandStack(), true);
                   while (alternar.wasPressed()) {
                       activo = !activo;
                       avisar(client, activo ? "Orden automático activado" : "Orden automático desactivado");
                   }
 
-                  // Clic derecho: se detecta la tecla directamente, funciona mirando al aire, bloques o mobs
                   boolean usando = client.options.useKey.isPressed();
                   if (usando && !usandoAntes && client.currentScreen == null) {
-                      iniciar(clave(client.player.getMainHandStack()), client);
+                      iniciar(client, client.player.getMainHandStack(), false);
                   }
                   usandoAntes = usando;
 
@@ -177,25 +187,73 @@ jobs:
                   }
               }
 
+              // ---------- Claves ----------
+
+              // Clave para ordenar la hotbar (nombre tal cual)
               private String clave(ItemStack pila) {
                   if (pila.isEmpty()) return VACIO;
-                  String tipo = Registries.ITEM.getId(pila.getItem()).toString();
                   Text nombre = pila.get(DataComponentTypes.CUSTOM_NAME);
-                  return tipo + "|" + (nombre == null ? "" : nombre.getString());
+                  return tipo(pila) + "|" + (nombre == null ? "" : nombre.getString());
+              }
+
+              private String tipo(ItemStack pila) {
+                  return Registries.ITEM.getId(pila.getItem()).toString();
+              }
+
+              // Clave para cooldowns: nombre sin colores, en minúsculas y sin espacios de más
+              private String claveCd(ItemStack pila) {
+                  if (pila.isEmpty()) return VACIO;
+                  Text nombre = pila.get(DataComponentTypes.CUSTOM_NAME);
+                  String n = nombre == null ? "" : nombre.getString();
+                  n = n.replaceAll("§.", "").toLowerCase().replaceAll("\\s+", " ").trim();
+                  return tipo(pila) + "|" + n;
+              }
+
+              // Devuelve la clave configurada para esta arma: por nombre, o por tipo si hay una sola de ese tipo
+              private String buscar(ItemStack pila) {
+                  if (pila.isEmpty()) return null;
+                  String k = claveCd(pila);
+                  if (duraciones.containsKey(k)) return k;
+                  String prefijo = tipo(pila) + "|";
+                  String unica = null;
+                  int cuantas = 0;
+                  for (String otra : duraciones.keySet()) {
+                      if (otra.startsWith(prefijo)) {
+                          unica = otra;
+                          cuantas++;
+                      }
+                  }
+                  return cuantas == 1 ? unica : null;
+              }
+
+              private String mostrar(String k) {
+                  int i = k.indexOf('|');
+                  String n = k.substring(i + 1);
+                  return n.isEmpty() ? k.substring(0, i) : n;
               }
 
               private String id(MinecraftClient client, int slot) {
                   return clave(client.player.getInventory().getStack(slot));
               }
 
-              private void iniciar(String k, MinecraftClient client) {
-                  Double d = duraciones.get(k);
-                  if (d == null) return;
+              // ---------- Cooldowns ----------
+
+              private void iniciar(MinecraftClient client, ItemStack pila, boolean avisarSiNo) {
+                  String k = buscar(pila);
+                  if (k == null) {
+                      if (avisarSiNo) avisar(client, "Esta arma no tiene cooldown (usa /cd info)");
+                      return;
+                  }
                   long ahora = System.currentTimeMillis();
                   Long f = fin.get(k);
                   if (f != null && f > ahora) return;
+                  double d = duraciones.get(k);
                   fin.put(k, ahora + (long) (d * 1000));
-                  avisar(client, "Cooldown iniciado: " + d + " s");
+                  avisar(client, "Cooldown iniciado: " + mostrar(k) + " " + d + " s");
+              }
+
+              private String texto(double resto) {
+                  return resto >= 10 ? String.valueOf((int) Math.ceil(resto)) : String.format("%.1f", resto);
               }
 
               private void dibujar(DrawContext ctx) {
@@ -204,39 +262,59 @@ jobs:
                   int ancho = ctx.getScaledWindowWidth();
                   int alto = ctx.getScaledWindowHeight();
                   long ahora = System.currentTimeMillis();
+                  Set<String> enHotbar = new HashSet<>();
 
                   for (int i = 0; i < 9; i++) {
-                      Long f = fin.get(id(client, i));
+                      String k = buscar(client.player.getInventory().getStack(i));
+                      if (k == null) continue;
+                      enHotbar.add(k);
+                      Long f = fin.get(k);
                       if (f == null || f <= ahora) continue;
-                      double resto = (f - ahora) / 1000.0;
+                      String t = texto((f - ahora) / 1000.0);
                       int x = ancho / 2 - 90 + i * 20 + 3;
                       int y = alto - 16 - 3;
-                      ctx.fill(x, y, x + 16, y + 16, 0xA0000000);
-                      String t = resto >= 10 ? String.valueOf((int) Math.ceil(resto)) : String.format("%.1f", resto);
-                      ctx.drawCenteredTextWithShadow(client.textRenderer, t, x + 8, y + 4, 0xFFFFFF55);
+                      ctx.fill(x, y, x + 16, y + 16, 0xB0000000);
+                      int w = client.textRenderer.getWidth(t);
+                      ctx.drawTextWithShadow(client.textRenderer, t, x + 8 - w / 2, y + 4, 0xFFFFFF55);
+                  }
+
+                  // Cooldowns de armas que no están en la hotbar (por ejemplo en el inventario)
+                  int linea = 0;
+                  for (Map.Entry<String, Long> e : fin.entrySet()) {
+                      if (e.getValue() <= ahora || enHotbar.contains(e.getKey())) continue;
+                      String t = mostrar(e.getKey()) + ": " + texto((e.getValue() - ahora) / 1000.0) + " s";
+                      ctx.drawTextWithShadow(client.textRenderer, t, 6, 6 + linea * 11, 0xFFFFFF55);
+                      linea++;
                   }
               }
 
-              private int poner(FabricClientCommandSource s, double segundos) {
-                  String k = clave(s.getPlayer().getMainHandStack());
-                  if (k.equals(VACIO)) {
-                      s.sendFeedback(Text.literal("Sostén un arma en la mano"));
+              // ---------- Comandos ----------
+
+              private ItemStack pilaDe(FabricClientCommandSource s, int indice) {
+                  return indice < 0 ? s.getPlayer().getMainHandStack() : s.getPlayer().getInventory().getStack(indice);
+              }
+
+              private int poner(FabricClientCommandSource s, double segundos, int indice) {
+                  ItemStack pila = pilaDe(s, indice);
+                  if (pila.isEmpty()) {
+                      s.sendFeedback(Text.literal("No hay ningún objeto ahí (en la mano o en esa casilla)"));
                       return 0;
                   }
+                  String k = claveCd(pila);
                   duraciones.put(k, segundos);
                   guardarCd();
-                  s.sendFeedback(Text.literal("Cooldown de " + segundos + "s para " + k.replace("|", " ")));
+                  s.sendFeedback(Text.literal("Guardado: " + mostrar(k) + " = " + segundos + " s"));
                   return 1;
               }
 
-              private int quitar(FabricClientCommandSource s) {
-                  String k = clave(s.getPlayer().getMainHandStack());
+              private int quitar(FabricClientCommandSource s, int indice) {
+                  String k = claveCd(pilaDe(s, indice));
                   if (duraciones.remove(k) != null) {
                       fin.remove(k);
                       guardarCd();
-                      s.sendFeedback(Text.literal("Cooldown quitado"));
+                      s.sendFeedback(Text.literal("Cooldown quitado: " + mostrar(k)));
                   } else {
-                      s.sendFeedback(Text.literal("Esa arma no tiene cooldown"));
+                      s.sendFeedback(Text.literal("Ese objeto no tiene cooldown"));
                   }
                   return 1;
               }
@@ -247,8 +325,33 @@ jobs:
                       return 1;
                   }
                   for (Map.Entry<String, Double> e : duraciones.entrySet()) {
-                      s.sendFeedback(Text.literal(e.getKey().replace("|", " ") + ": " + e.getValue() + "s"));
+                      s.sendFeedback(Text.literal(e.getKey() + " = " + e.getValue() + " s"));
                   }
+                  return 1;
+              }
+
+              // Muestra los objetos del inventario con su número para usar con /cd <segundos> <número>
+              private int items(FabricClientCommandSource s) {
+                  for (int i = 0; i < 36; i++) {
+                      ItemStack p = s.getPlayer().getInventory().getStack(i);
+                      if (p.isEmpty()) continue;
+                      String k = claveCd(p);
+                      String n = mostrar(k);
+                      s.sendFeedback(Text.literal((i + 1) + ": " + n + (buscar(p) != null ? "  [con cooldown]" : "")));
+                  }
+                  return 1;
+              }
+
+              private int info(FabricClientCommandSource s) {
+                  ItemStack p = s.getPlayer().getMainHandStack();
+                  if (p.isEmpty()) {
+                      s.sendFeedback(Text.literal("No tienes nada en la mano"));
+                      return 0;
+                  }
+                  String k = claveCd(p);
+                  String c = buscar(p);
+                  s.sendFeedback(Text.literal("El mod ve: " + k));
+                  s.sendFeedback(Text.literal(c == null ? "Sin cooldown configurado" : "Cooldown: " + duraciones.get(c) + " s (" + c + ")"));
                   return 1;
               }
 
@@ -275,6 +378,8 @@ jobs:
                       e.printStackTrace();
                   }
               }
+
+              // ---------- Hotbar ----------
 
               private void guardarHotbar(MinecraftClient client) {
                   guardada = new ArrayList<>();
@@ -323,32 +428,6 @@ jobs:
           EOF
 
       - name: Parte específica de 1.21.4
-        if: ${{ !matrix.nueva }}
-        run: |
-          cat > src/main/java/com/ejemplo/hotbar/Compat.java <<'EOF'
-          package com.ejemplo.hotbar;
-
-          import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
-          import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
-          import net.minecraft.client.gui.DrawContext;
-          import net.minecraft.client.option.KeyBinding;
-          import net.minecraft.client.util.InputUtil;
-
-          import java.util.function.Consumer;
-
-          final class Compat {
-              static KeyBinding tecla(String nombre, int codigo) {
-                  return KeyBindingHelper.registerKeyBinding(
-                          new KeyBinding(nombre, InputUtil.Type.KEYSYM, codigo, "Hotbar Fija"));
-              }
-
-              static void hud(Consumer<DrawContext> dibujo) {
-                  HudRenderCallback.EVENT.register((ctx, tickCounter) -> dibujo.accept(ctx));
-              }
-          }
-          EOF
-
-      - name: Parte específica de 1.21.11
         if: ${{ matrix.nueva }}
         run: |
           cat > src/main/java/com/ejemplo/hotbar/Compat.java <<'EOF'
