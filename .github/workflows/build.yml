@@ -3,8 +3,26 @@ on: [push, workflow_dispatch]
 jobs:
   build:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mc: '1.21.4'
+            yarn: '1.21.4+build.8'
+            loader: '0.16.10'
+            api: '0.119.2+1.21.4'
+            loom: '1.9.2'
+            gradle: '8.12'
+            nueva: false
+          - mc: '1.21.11'
+            yarn: '1.21.11+build.4'
+            loader: '0.18.4'
+            api: '0.141.1+1.21.11'
+            loom: '1.14-SNAPSHOT'
+            gradle: '9.2.1'
+            nueva: true
     steps:
-      - name: Crear archivos
+      - name: Crear archivos comunes
         run: |
           mkdir -p src/main/java/com/ejemplo/hotbar src/main/resources
 
@@ -19,14 +37,14 @@ jobs:
           EOF
 
           cat > build.gradle <<'EOF'
-          plugins { id 'fabric-loom' version '1.9.2' }
-          version = '1.0.0'
+          plugins { id 'fabric-loom' version '${{ matrix.loom }}' }
+          version = '1.0.4+${{ matrix.mc }}'
           group = 'com.ejemplo'
           dependencies {
-              minecraft 'com.mojang:minecraft:1.21.4'
-              mappings 'net.fabricmc:yarn:1.21.4+build.8:v2'
-              modImplementation 'net.fabricmc:fabric-loader:0.16.10'
-              modImplementation 'net.fabricmc.fabric-api:fabric-api:0.119.2+1.21.4'
+              minecraft 'com.mojang:minecraft:${{ matrix.mc }}'
+              mappings 'net.fabricmc:yarn:${{ matrix.yarn }}:v2'
+              modImplementation 'net.fabricmc:fabric-loader:${{ matrix.loader }}'
+              modImplementation 'net.fabricmc.fabric-api:fabric-api:${{ matrix.api }}'
           }
           tasks.withType(JavaCompile).configureEach { options.release = 21 }
           EOF
@@ -37,70 +55,193 @@ jobs:
           {
             "schemaVersion": 1,
             "id": "hotbarfija",
-            "version": "1.0.1",
+            "version": "1.0.4",
             "name": "Hotbar Fija",
             "environment": "client",
             "entrypoints": { "client": ["com.ejemplo.hotbar.HotbarFija"] },
-            "depends": { "minecraft": "1.21.4", "fabricloader": ">=0.16.0", "fabric-api": "*" }
+            "depends": { "minecraft": "${{ matrix.mc }}", "fabricloader": ">=0.16.0", "fabric-api": "*" }
           }
           EOF
 
           cat > src/main/java/com/ejemplo/hotbar/HotbarFija.java <<'EOF'
           package com.ejemplo.hotbar;
 
+          import com.mojang.brigadier.arguments.DoubleArgumentType;
           import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
+          import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+          import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
           import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
-          import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+          import net.fabricmc.fabric.api.event.player.UseItemCallback;
           import net.fabricmc.loader.api.FabricLoader;
           import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.gui.DrawContext;
           import net.minecraft.client.option.KeyBinding;
-          import net.minecraft.client.util.InputUtil;
           import net.minecraft.component.DataComponentTypes;
           import net.minecraft.item.ItemStack;
           import net.minecraft.registry.Registries;
           import net.minecraft.screen.slot.SlotActionType;
           import net.minecraft.text.Text;
+          import net.minecraft.util.ActionResult;
+          import net.minecraft.util.Hand;
           import org.lwjgl.glfw.GLFW;
 
           import java.io.IOException;
           import java.nio.file.Files;
           import java.nio.file.Path;
           import java.util.ArrayList;
+          import java.util.HashMap;
           import java.util.List;
+          import java.util.Map;
 
           public class HotbarFija implements ClientModInitializer {
               private static final String VACIO = "minecraft:air|";
               private final Path archivo = FabricLoader.getInstance().getConfigDir().resolve("hotbarfija2.txt");
+              private final Path archivoCd = FabricLoader.getInstance().getConfigDir().resolve("hotbarfija_cd.txt");
               private List<String> guardada = new ArrayList<>();
               private boolean activo = true;
-              private int espera = 0;
+
+              private final Map<String, Double> duraciones = new HashMap<>();
+              private final Map<String, Long> fin = new HashMap<>();
 
               @Override
               public void onInitializeClient() {
-                  KeyBinding guardar = KeyBindingHelper.registerKeyBinding(new KeyBinding(
-                          "Guardar hotbar", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_H, "Hotbar Fija"));
-                  KeyBinding alternar = KeyBindingHelper.registerKeyBinding(new KeyBinding(
-                          "Activar/desactivar", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_J, "Hotbar Fija"));
+                  KeyBinding guardar = Compat.tecla("Guardar hotbar", GLFW.GLFW_KEY_H);
+                  KeyBinding alternar = Compat.tecla("Activar/desactivar", GLFW.GLFW_KEY_J);
+                  KeyBinding manual = Compat.tecla("Iniciar cooldown del arma en mano", GLFW.GLFW_KEY_K);
                   cargar();
+                  cargarCd();
 
-                  ClientTickEvents.END_CLIENT_TICK.register(client -> {
-                      if (client.player == null || client.interactionManager == null) return;
-                      while (guardar.wasPressed()) guardarHotbar(client);
-                      while (alternar.wasPressed()) {
-                          activo = !activo;
-                          avisar(client, activo ? "Orden automático activado" : "Orden automático desactivado");
+                  ClientTickEvents.START_CLIENT_TICK.register(client -> tick(client, guardar, alternar, manual));
+                  ClientTickEvents.END_CLIENT_TICK.register(client -> tick(client, guardar, alternar, manual));
+
+                  UseItemCallback.EVENT.register((player, world, hand) -> {
+                      if (world.isClient() && hand == Hand.MAIN_HAND) {
+                          iniciar(clave(player.getStackInHand(hand)));
                       }
-                      if (espera > 0) espera--;
-                      else if (activo) ordenar(client);
+                      return ActionResult.PASS;
                   });
+
+                  Compat.hud(this::dibujar);
+
+                  ClientCommandRegistrationCallback.EVENT.register((dispatcher, registro) ->
+                          dispatcher.register(ClientCommandManager.literal("cd")
+                                  .then(ClientCommandManager.argument("segundos", DoubleArgumentType.doubleArg(0.1))
+                                          .executes(c -> poner(c.getSource(), DoubleArgumentType.getDouble(c, "segundos"))))
+                                  .then(ClientCommandManager.literal("quitar")
+                                          .executes(c -> quitar(c.getSource())))
+                                  .then(ClientCommandManager.literal("lista")
+                                          .executes(c -> lista(c.getSource())))));
               }
 
-              // Clave del objeto: tipo + nombre personalizado (el del yunque)
-              private String id(MinecraftClient client, int slot) {
-                  ItemStack pila = client.player.getInventory().getStack(slot);
+              private void tick(MinecraftClient client, KeyBinding guardar, KeyBinding alternar, KeyBinding manual) {
+                  if (client.player == null || client.interactionManager == null) return;
+                  while (guardar.wasPressed()) guardarHotbar(client);
+                  while (manual.wasPressed()) iniciar(clave(client.player.getMainHandStack()));
+                  while (alternar.wasPressed()) {
+                      activo = !activo;
+                      avisar(client, activo ? "Orden automático activado" : "Orden automático desactivado");
+                  }
+                  if (!activo) return;
+                  for (int n = 0; n < 9 && ordenar(client); n++) { }
+              }
+
+              private String clave(ItemStack pila) {
+                  if (pila.isEmpty()) return VACIO;
                   String tipo = Registries.ITEM.getId(pila.getItem()).toString();
                   Text nombre = pila.get(DataComponentTypes.CUSTOM_NAME);
                   return tipo + "|" + (nombre == null ? "" : nombre.getString());
+              }
+
+              private String id(MinecraftClient client, int slot) {
+                  return clave(client.player.getInventory().getStack(slot));
+              }
+
+              private void iniciar(String k) {
+                  Double d = duraciones.get(k);
+                  if (d == null) return;
+                  long ahora = System.currentTimeMillis();
+                  Long f = fin.get(k);
+                  if (f != null && f > ahora) return;
+                  fin.put(k, ahora + (long) (d * 1000));
+              }
+
+              private void dibujar(DrawContext ctx) {
+                  MinecraftClient client = MinecraftClient.getInstance();
+                  if (client.player == null || client.options.hudHidden) return;
+                  int ancho = ctx.getScaledWindowWidth();
+                  int alto = ctx.getScaledWindowHeight();
+                  long ahora = System.currentTimeMillis();
+
+                  for (int i = 0; i < 9; i++) {
+                      Long f = fin.get(id(client, i));
+                      if (f == null || f <= ahora) continue;
+                      double resto = (f - ahora) / 1000.0;
+                      int x = ancho / 2 - 90 + i * 20 + 3;
+                      int y = alto - 16 - 3;
+                      ctx.fill(x, y, x + 16, y + 16, 0xA0000000);
+                      String t = resto >= 10 ? String.valueOf((int) Math.ceil(resto)) : String.format("%.1f", resto);
+                      ctx.drawCenteredTextWithShadow(client.textRenderer, t, x + 8, y + 4, 0xFFFFFF55);
+                  }
+              }
+
+              private int poner(FabricClientCommandSource s, double segundos) {
+                  String k = clave(s.getPlayer().getMainHandStack());
+                  if (k.equals(VACIO)) {
+                      s.sendFeedback(Text.literal("Sostén un arma en la mano"));
+                      return 0;
+                  }
+                  duraciones.put(k, segundos);
+                  guardarCd();
+                  s.sendFeedback(Text.literal("Cooldown de " + segundos + "s para " + k.replace("|", " ")));
+                  return 1;
+              }
+
+              private int quitar(FabricClientCommandSource s) {
+                  String k = clave(s.getPlayer().getMainHandStack());
+                  if (duraciones.remove(k) != null) {
+                      fin.remove(k);
+                      guardarCd();
+                      s.sendFeedback(Text.literal("Cooldown quitado"));
+                  } else {
+                      s.sendFeedback(Text.literal("Esa arma no tiene cooldown"));
+                  }
+                  return 1;
+              }
+
+              private int lista(FabricClientCommandSource s) {
+                  if (duraciones.isEmpty()) {
+                      s.sendFeedback(Text.literal("No hay cooldowns configurados"));
+                      return 1;
+                  }
+                  for (Map.Entry<String, Double> e : duraciones.entrySet()) {
+                      s.sendFeedback(Text.literal(e.getKey().replace("|", " ") + ": " + e.getValue() + "s"));
+                  }
+                  return 1;
+              }
+
+              private void guardarCd() {
+                  List<String> lineas = new ArrayList<>();
+                  for (Map.Entry<String, Double> e : duraciones.entrySet()) {
+                      lineas.add(e.getKey() + "\t" + e.getValue());
+                  }
+                  try {
+                      Files.write(archivoCd, lineas);
+                  } catch (IOException e) {
+                      e.printStackTrace();
+                  }
+              }
+
+              private void cargarCd() {
+                  try {
+                      if (!Files.exists(archivoCd)) return;
+                      for (String linea : Files.readAllLines(archivoCd)) {
+                          String[] p = linea.split("\t");
+                          if (p.length == 2) duraciones.put(p[0], Double.parseDouble(p[1]));
+                      }
+                  } catch (IOException | NumberFormatException e) {
+                      e.printStackTrace();
+                  }
               }
 
               private void guardarHotbar(MinecraftClient client) {
@@ -122,11 +263,11 @@ jobs:
                   }
               }
 
-              private void ordenar(MinecraftClient client) {
+              private boolean ordenar(MinecraftClient client) {
                   var player = client.player;
                   if (guardada.size() != 9 || client.currentScreen != null || player.isSpectator()
                           || player.currentScreenHandler != player.playerScreenHandler
-                          || !player.playerScreenHandler.getCursorStack().isEmpty()) return;
+                          || !player.playerScreenHandler.getCursorStack().isEmpty()) return false;
 
                   for (int destino = 0; destino < 9; destino++) {
                       String buscado = guardada.get(destino);
@@ -139,10 +280,10 @@ jobs:
                           int slot = origen < 9 ? 36 + origen : origen;
                           client.interactionManager.clickSlot(player.playerScreenHandler.syncId,
                                   slot, destino, SlotActionType.SWAP, player);
-                          espera = 4;
-                          return;
+                          return true;
                       }
                   }
+                  return false;
               }
 
               private void avisar(MinecraftClient client, String mensaje) {
@@ -151,16 +292,77 @@ jobs:
           }
           EOF
 
+      - name: Parte específica de 1.21.4
+        if: ${{ !matrix.nueva }}
+        run: |
+          cat > src/main/java/com/ejemplo/hotbar/Compat.java <<'EOF'
+          package com.ejemplo.hotbar;
+
+          import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+          import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.option.KeyBinding;
+          import net.minecraft.client.util.InputUtil;
+
+          import java.util.function.Consumer;
+
+          final class Compat {
+              static KeyBinding tecla(String nombre, int codigo) {
+                  return KeyBindingHelper.registerKeyBinding(
+                          new KeyBinding(nombre, InputUtil.Type.KEYSYM, codigo, "Hotbar Fija"));
+              }
+
+              static void hud(Consumer<DrawContext> dibujo) {
+                  HudRenderCallback.EVENT.register((ctx, tickCounter) -> dibujo.accept(ctx));
+              }
+          }
+          EOF
+
+      - name: Parte específica de 1.21.11
+        if: ${{ matrix.nueva }}
+        run: |
+          cat > src/main/java/com/ejemplo/hotbar/Compat.java <<'EOF'
+          package com.ejemplo.hotbar;
+
+          import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+          import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.option.KeyBinding;
+          import net.minecraft.client.util.InputUtil;
+          import net.minecraft.util.Identifier;
+
+          import java.util.function.Consumer;
+
+          final class Compat {
+              private static final KeyBinding.Category CATEGORIA =
+                      KeyBinding.Category.create(Identifier.of("hotbarfija", "general"));
+
+              static KeyBinding tecla(String nombre, int codigo) {
+                  return KeyBindingHelper.registerKeyBinding(
+                          new KeyBinding(nombre, InputUtil.Type.KEYSYM, codigo, CATEGORIA));
+              }
+
+              static void hud(Consumer<DrawContext> dibujo) {
+                  HudElementRegistry.addLast(Identifier.of("hotbarfija", "cooldowns"),
+                          (ctx, tickCounter) -> dibujo.accept(ctx));
+              }
+          }
+          EOF
+
+      - uses: actions/checkout@v4
+        if: false
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 21
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.12'
+          gradle-version: ${{ matrix.gradle }}
       - run: gradle build --no-daemon
       - uses: actions/upload-artifact@v4
         with:
-          name: hotbar-fija
-          path: build/libs/*.jar
+          name: hotbar-fija-${{ matrix.mc }}
+          path: |
+            build/libs/*.jar
+            !build/libs/*-sources.jar
           if-no-files-found: error
