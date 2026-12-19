@@ -38,7 +38,7 @@ jobs:
 
           cat > build.gradle <<'EOF'
           plugins { id 'fabric-loom' version '${{ matrix.loom }}' }
-          version = '1.0.4+${{ matrix.mc }}'
+          version = '1.0.6+${{ matrix.mc }}'
           group = 'com.ejemplo'
           dependencies {
               minecraft 'com.mojang:minecraft:${{ matrix.mc }}'
@@ -55,7 +55,7 @@ jobs:
           {
             "schemaVersion": 1,
             "id": "hotbarfija",
-            "version": "1.0.4",
+            "version": "1.0.6",
             "name": "Hotbar Fija",
             "environment": "client",
             "entrypoints": { "client": ["com.ejemplo.hotbar.HotbarFija"] },
@@ -72,7 +72,6 @@ jobs:
           import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
           import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
           import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
-          import net.fabricmc.fabric.api.event.player.UseItemCallback;
           import net.fabricmc.loader.api.FabricLoader;
           import net.minecraft.client.MinecraftClient;
           import net.minecraft.client.gui.DrawContext;
@@ -82,13 +81,12 @@ jobs:
           import net.minecraft.registry.Registries;
           import net.minecraft.screen.slot.SlotActionType;
           import net.minecraft.text.Text;
-          import net.minecraft.util.ActionResult;
-          import net.minecraft.util.Hand;
           import org.lwjgl.glfw.GLFW;
 
           import java.io.IOException;
           import java.nio.file.Files;
           import java.nio.file.Path;
+          import java.util.ArrayDeque;
           import java.util.ArrayList;
           import java.util.HashMap;
           import java.util.List;
@@ -101,6 +99,13 @@ jobs:
               private List<String> guardada = new ArrayList<>();
               private boolean activo = true;
 
+              // Control anti-bucle
+              private int espera = 0;
+              private int estable = 0;
+              private long pausaHasta = 0;
+              private final ArrayDeque<Long> recientes = new ArrayDeque<>();
+
+              private boolean usandoAntes = false;
               private final Map<String, Double> duraciones = new HashMap<>();
               private final Map<String, Long> fin = new HashMap<>();
 
@@ -112,15 +117,7 @@ jobs:
                   cargar();
                   cargarCd();
 
-                  ClientTickEvents.START_CLIENT_TICK.register(client -> tick(client, guardar, alternar, manual));
                   ClientTickEvents.END_CLIENT_TICK.register(client -> tick(client, guardar, alternar, manual));
-
-                  UseItemCallback.EVENT.register((player, world, hand) -> {
-                      if (world.isClient() && hand == Hand.MAIN_HAND) {
-                          iniciar(clave(player.getStackInHand(hand)));
-                      }
-                      return ActionResult.PASS;
-                  });
 
                   Compat.hud(this::dibujar);
 
@@ -137,13 +134,47 @@ jobs:
               private void tick(MinecraftClient client, KeyBinding guardar, KeyBinding alternar, KeyBinding manual) {
                   if (client.player == null || client.interactionManager == null) return;
                   while (guardar.wasPressed()) guardarHotbar(client);
-                  while (manual.wasPressed()) iniciar(clave(client.player.getMainHandStack()));
+                  while (manual.wasPressed()) iniciar(clave(client.player.getMainHandStack()), client);
                   while (alternar.wasPressed()) {
                       activo = !activo;
                       avisar(client, activo ? "Orden automático activado" : "Orden automático desactivado");
                   }
+
+                  // Clic derecho: se detecta la tecla directamente, funciona mirando al aire, bloques o mobs
+                  boolean usando = client.options.useKey.isPressed();
+                  if (usando && !usandoAntes && client.currentScreen == null) {
+                      iniciar(clave(client.player.getMainHandStack()), client);
+                  }
+                  usandoAntes = usando;
+
                   if (!activo) return;
-                  for (int n = 0; n < 9 && ordenar(client); n++) { }
+
+                  long ahora = System.currentTimeMillis();
+                  if (ahora < pausaHasta) return;
+                  if (espera > 0) {
+                      espera--;
+                      return;
+                  }
+
+                  int[] cambio = buscarCambio(client);
+                  if (cambio == null) {
+                      estable = 0;
+                      return;
+                  }
+                  if (++estable < 2) return;
+                  estable = 0;
+
+                  client.interactionManager.clickSlot(client.player.playerScreenHandler.syncId,
+                          cambio[0], cambio[1], SlotActionType.SWAP, client.player);
+                  espera = 2;
+
+                  recientes.addLast(ahora);
+                  while (!recientes.isEmpty() && ahora - recientes.peekFirst() > 2000) recientes.removeFirst();
+                  if (recientes.size() > 8) {
+                      pausaHasta = ahora + 5000;
+                      recientes.clear();
+                      avisar(client, "Pausa de 5 s: el servidor está revirtiendo los cambios");
+                  }
               }
 
               private String clave(ItemStack pila) {
@@ -157,13 +188,14 @@ jobs:
                   return clave(client.player.getInventory().getStack(slot));
               }
 
-              private void iniciar(String k) {
+              private void iniciar(String k, MinecraftClient client) {
                   Double d = duraciones.get(k);
                   if (d == null) return;
                   long ahora = System.currentTimeMillis();
                   Long f = fin.get(k);
                   if (f != null && f > ahora) return;
                   fin.put(k, ahora + (long) (d * 1000));
+                  avisar(client, "Cooldown iniciado: " + d + " s");
               }
 
               private void dibujar(DrawContext ctx) {
@@ -263,11 +295,11 @@ jobs:
                   }
               }
 
-              private boolean ordenar(MinecraftClient client) {
+              private int[] buscarCambio(MinecraftClient client) {
                   var player = client.player;
                   if (guardada.size() != 9 || client.currentScreen != null || player.isSpectator()
                           || player.currentScreenHandler != player.playerScreenHandler
-                          || !player.playerScreenHandler.getCursorStack().isEmpty()) return false;
+                          || !player.playerScreenHandler.getCursorStack().isEmpty()) return null;
 
                   for (int destino = 0; destino < 9; destino++) {
                       String buscado = guardada.get(destino);
@@ -278,12 +310,10 @@ jobs:
                           if (origen < 9 && guardada.get(origen).equals(buscado)) continue;
 
                           int slot = origen < 9 ? 36 + origen : origen;
-                          client.interactionManager.clickSlot(player.playerScreenHandler.syncId,
-                                  slot, destino, SlotActionType.SWAP, player);
-                          return true;
+                          return new int[]{slot, destino};
                       }
                   }
-                  return false;
+                  return null;
               }
 
               private void avisar(MinecraftClient client, String mensaje) {
@@ -349,8 +379,6 @@ jobs:
           }
           EOF
 
-      - uses: actions/checkout@v4
-        if: false
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
